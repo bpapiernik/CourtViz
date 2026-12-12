@@ -1,6 +1,7 @@
 import { useState, useEffect } from 'react';
-
-const API = 'https://march-madness-bracket-query.onrender.com';
+// The 2026 simulations now run in the browser from static files in /public/bracket2026
+// (exported once with export_bracket_static.R) - no Render API needed.
+import { loadBaseline, queryBracket } from '../lib/bracketEngine';
 
 const ROUND_OPTIONS_FULL = [
   { value: 'loss_r1',  label: 'Loses R64' },
@@ -149,6 +150,7 @@ export default function BracketPage() {
   const [loading, setLoading]           = useState(true);
   const [querying, setQuerying]         = useState(false);
   const [error, setError]               = useState(null);
+  const [scenarioError, setScenarioError] = useState(null);
 
   const [team1, setTeam1]   = useState('');
   const [round1, setRound1] = useState('');
@@ -163,8 +165,8 @@ export default function BracketPage() {
   // Load both baselines on mount
   useEffect(() => {
     Promise.all([
-      fetch(`${API}/baseline`).then(r => r.json()),
-      fetch(`${API}/s16/baseline`).then(r => r.json()),
+      loadBaseline('full'),
+      loadBaseline('s16'),
     ])
       .then(([full, s16]) => {
         setBaselineFull(Array.isArray(parseApiResponse(full)) ? parseApiResponse(full) : []);
@@ -187,6 +189,7 @@ export default function BracketPage() {
   }, [mode]);
 
   useEffect(() => {
+    setScenarioError(null);
     if (activeConditions.length === 0) {
       setScenarioData(null);
       return;
@@ -194,16 +197,20 @@ export default function BracketPage() {
     setQuerying(true);
     const conditions = {};
     activeConditions.forEach(c => { conditions[c.team] = c.round; });
-    const encoded  = encodeURIComponent(JSON.stringify(conditions));
-    const endpoint = mode === 's16' ? `${API}/s16/query` : `${API}/query`;
-    fetch(`${endpoint}?conditions=${encoded}&sort_by=delta_winner`)
-      .then(r => r.json())
-      .then(data => {
-        const arr = parseApiResponse(data);
+    let cancelled = false;
+    queryBracket(mode, conditions, { sortBy: 'delta_winner' })
+      .then(arr => {
+        if (cancelled) return;
+        if (arr && arr.error) setScenarioError(arr.error);
         setScenarioData(Array.isArray(arr) ? arr : []);
         setQuerying(false);
       })
-      .catch(() => setQuerying(false));
+      .catch(e => {
+        if (cancelled) return;
+        setScenarioError('Could not load simulations: ' + e.message);
+        setQuerying(false);
+      });
+    return () => { cancelled = true; };
   }, [activeConditions, mode]);
 
   const isS16        = mode === 's16';
@@ -411,6 +418,12 @@ export default function BracketPage() {
         {querying && (
           <div style={{ color: '#1d4ed8', fontSize: 12, marginTop: 10, fontFamily: 'monospace' }}>
             ⟳ Querying {activeConditions.map(c => displayName(c.team)).join(' + ')} scenario...
+          </div>
+        )}
+
+        {scenarioError && !querying && (
+          <div style={{ color: '#dc2626', fontSize: 12, marginTop: 10, fontFamily: 'monospace' }}>
+            {scenarioError}
           </div>
         )}
       </div>
