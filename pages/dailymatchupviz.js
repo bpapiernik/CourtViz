@@ -2,6 +2,34 @@
 import { useEffect, useMemo, useState } from "react";
 import { supabase } from "../lib/supabaseClient";
 
+// ── Season / model settings ────────────────────────────────────────────────
+const SIM_YEAR = 2027;                                   // 2026-27 season
+const API = "https://march-madness-api.fly.dev";
+
+// Which model made the picks on a given date. Records and the Model column use this.
+// If the old model was still making picks early in 2026-27, set HE_MODEL_START to the
+// first day the new (Hoop-Explorer) pipeline ran.
+const HE_MODEL_START = "2026-11-01";
+const MODEL_ERAS = [
+  { key: "he", label: "2026–27", model: "HE model", from: HE_MODEL_START, to: "2099-12-31" },
+  { key: "sq", label: "2025–26", model: "old model", from: "2025-11-01", to: "2026-10-31" },
+];
+const eraForDate = (d) => MODEL_ERAS.find(e => d && d >= e.from && d <= e.to) || null;
+
+// Season label from a game date: Nov 2026 – Apr 2027 -> "2026–27"
+const seasonOf = (d) => {
+  if (!d) return "";
+  const y = Number(String(d).slice(0, 4)), m = Number(String(d).slice(5, 7));
+  const start = m >= 7 ? y : y - 1;
+  return `${start}–${String(start + 1).slice(-2)}`;
+};
+
+// Season presets for the Historic view (dates are inclusive)
+const SEASON_RANGES = {
+  "2026-27": { from: "2026-11-01", to: "2027-04-15" },
+  "2025-26": { from: "2025-11-01", to: "2026-04-15" },
+};
+
 export default function DailyMatchupViz() {
   const [teams, setTeams] = useState([]);
   const [team1, setTeam1] = useState("");
@@ -9,8 +37,10 @@ export default function DailyMatchupViz() {
   const [result, setResult] = useState(null);
   const [simLoading, setSimLoading] = useState(false);
   const [historicOdds, setHistoricOdds] = useState([]);
+  const [venue, setVenue] = useState("neutral");          // "neutral" | "team1" | "team2"
 
   const [source, setSource] = useState("Today");
+  const [season, setSeason] = useState("custom");           // Historic: "custom" | "2026-27" | "2025-26" | "all"
   const [fromDate, setFromDate] = useState("");
   const [toDate, setToDate] = useState("");
   const [homeContains, setHomeContains] = useState("");
@@ -22,10 +52,11 @@ export default function DailyMatchupViz() {
   const [matchups, setMatchups] = useState([]);
   const [sortKey, setSortKey] = useState("official_play");
   const [sortDir, setSortDir] = useState("desc");
-  const [officialRecord, setOfficialRecord] = useState({ wins: 0, losses: 0, pushes: 0, winPct: null });
-  const [yesterdayRecord, setYesterdayRecord] = useState({ wins: 0, losses: 0, pushes: 0, winPct: null });
+  const emptyRecord = { wins: 0, losses: 0, pushes: 0, winPct: null };
+  const [eraRecords, setEraRecords] = useState({ he: emptyRecord, sq: emptyRecord });
+  const [yesterdayRecord, setYesterdayRecord] = useState(emptyRecord);
 
-  // Helper functions
+  // ── Helpers ──────────────────────────────────────────────────────────────
   const getTodayCTIso = () => {
     const parts = new Intl.DateTimeFormat("en-CA", {
       timeZone: "America/Chicago",
@@ -58,14 +89,16 @@ export default function DailyMatchupViz() {
     return diff > 0 ? `${r.away} -${lineText}` : `${r.home} +${lineText}`;
   };
 
-  // Fetch teams + historic odds
+  // ── Fetch teams + historic odds ───────────────────────────────────────────
   useEffect(() => {
     async function fetchTeams() {
       const batchSize = 1000;
       let start = 0, allRows = [], finished = false;
       while (!finished) {
         const { data, error } = await supabase
-          .from("march_madness_sq_players").select("TEAM").range(start, start + batchSize - 1);
+          .from("team_features_he").select("TEAM")
+          .eq("YEAR", SIM_YEAR).eq("has_em", true)          // only teams the model can score
+          .range(start, start + batchSize - 1);
         if (error) { console.error("Error fetching teams:", error); return; }
         allRows = allRows.concat(data || []);
         if (!data || data.length < batchSize) finished = true;
@@ -85,7 +118,7 @@ export default function DailyMatchupViz() {
     fetchHistoricOdds();
   }, []);
 
-  // Default date range
+  // ── Default date range ────────────────────────────────────────────────────
   useEffect(() => {
     const todayCT = getTodayCTIso();
     const dt = new Date(`${todayCT}T00:00:00`);
@@ -104,7 +137,21 @@ export default function DailyMatchupViz() {
     }
   }, [source]);
 
-  // Expected spread text
+  // Picking a season in Historic view fills in its date range ("custom" leaves the dates alone)
+  useEffect(() => {
+    if (source !== "Historic" || season === "custom") return;
+    const todayCT = getTodayCTIso();
+    if (season === "all") {
+      setFromDate("2025-11-01");
+      setToDate(todayCT);
+    } else {
+      const r = SEASON_RANGES[season];
+      setFromDate(r.from);
+      setToDate(r.to < todayCT ? r.to : todayCT);
+    }
+  }, [season, source]);
+
+  // ── Expected spread text ──────────────────────────────────────────────────
   const expectedSpreadText = useMemo(() => {
     if (!result || result.error) return null;
     if (!historicOdds || historicOdds.length === 0) return null;
@@ -124,28 +171,31 @@ export default function DailyMatchupViz() {
     return { team: favoriteTeam, line: lineText };
   }, [result, historicOdds]);
 
-  // Simulate
+  // ── Simulate ──────────────────────────────────────────────────────────────
   const simulateLiveMatchup = async () => {
     if (!team1 || !team2) return;
     setSimLoading(true);
     setResult(null);
     try {
-      const url = new URL("https://march-madness-api.fly.dev/simulate_live");
+      const url = new URL(`${API}/simulate_he`);
       url.searchParams.append("team1", team1);
       url.searchParams.append("team2", team2);
-      url.searchParams.append("year", "2026");
-      url.searchParams.append("num_simulations", "100000");
+      url.searchParams.append("year", String(SIM_YEAR));
+      // home: 1 = team1 at home, -1 = team2 at home, 0 = neutral
+      url.searchParams.append("home", venue === "team1" ? "1" : venue === "team2" ? "-1" : "0");
+      url.searchParams.append("num_simulations", "10000");
       const res = await fetch(url.toString());
       const data = await res.json();
       setResult(data);
     } catch (err) {
       console.error("Simulation error:", err);
+      setResult({ error: "Could not reach the simulator. Try again." });
     } finally {
       setSimLoading(false);
     }
   };
 
-  // Fetch matchups 
+  // ── Fetch matchups ────────────────────────────────────────────────────────
   const fetchMatchups = async () => {
     setMatchupsLoading(true);
     setMatchups([]);
@@ -157,7 +207,7 @@ export default function DailyMatchupViz() {
           .select(["date","home","away","home_win_prob","away_win_prob","vegas_line","vegas_ou","suggested_odds","spread_diff","official_play","model_favorite","percentage_to_match","suggested_spread_raw","suggested_spread_adj"].join(","))
           .eq("date", todayCT).order("date", { ascending: true }).order("home", { ascending: true });
         if (error) { console.error("Error fetching today_games:", error); return; }
-        setMatchups((data || []).map(r => ({ source: "TODAY", ...r, score: null, home_margin_actual: null, model_pick: null, model_correct: null, official_pick: null, official_win: null, official_push: null })));
+        setMatchups((data || []).map(r => ({ source: "TODAY", ...r, season: seasonOf(r.date), model: eraForDate(r.date)?.model ?? "", score: null, home_margin_actual: null, model_pick: null, model_correct: null, official_pick: null, official_win: null, official_push: null })));
       } else {
         if (!fromDate || !toDate) return;
         let allRows = [], from = 0;
@@ -174,7 +224,7 @@ export default function DailyMatchupViz() {
           if (!data || data.length < pageSize) break;
           from += pageSize;
         }
-        setMatchups(allRows.map(r => ({ source: "HISTORIC", ...r })));
+        setMatchups(allRows.map(r => ({ source: "HISTORIC", ...r, season: seasonOf(r.date), model: eraForDate(r.date)?.model ?? "" })));
       }
     } finally {
       setMatchupsLoading(false);
@@ -185,9 +235,22 @@ export default function DailyMatchupViz() {
     if (fromDate && toDate) fetchMatchups();
   }, [fromDate, toDate, source]);
 
-  // Official record 
+  // ── Official records, one per model era (2026-27 HE model, 2025-26 old model) ──
+  const tallyRecord = rows => {
+    let wins = 0, losses = 0, pushes = 0;
+    for (const r of rows) {
+      const op = String(r.official_play || "").toUpperCase();
+      const ok = String(r.official_pick || "").toUpperCase();
+      if (!((op && op !== "NO") || (ok && ok !== "NO_PLAY"))) continue;
+      const w = Number(r.official_win), p = Number(r.official_push);
+      if (p === 1) pushes++; else if (w === 1) wins++; else if (w === 0) losses++;
+    }
+    const denom = wins + losses;
+    return { wins, losses, pushes, winPct: denom > 0 ? wins / denom : null };
+  };
+
   useEffect(() => {
-    async function fetchOfficialRecord() {
+    async function fetchEraRecords() {
       const todayCT = getTodayCTIso();
       let allRows = [], from = 0;
       while (true) {
@@ -200,21 +263,11 @@ export default function DailyMatchupViz() {
         if (!data || data.length < 1000) break;
         from += 1000;
       }
-      const isOfficialPlay = r => {
-        const op = String(r.official_play || "").toUpperCase();
-        const ok = String(r.official_pick || "").toUpperCase();
-        return (op && op !== "NO") || (ok && ok !== "NO_PLAY");
-      };
-      let wins = 0, losses = 0, pushes = 0;
-      for (const r of allRows) {
-        if (!isOfficialPlay(r)) continue;
-        const w = Number(r.official_win), p = Number(r.official_push);
-        if (p === 1) pushes++; else if (w === 1) wins++; else if (w === 0) losses++;
-      }
-      const denom = wins + losses;
-      setOfficialRecord({ wins, losses, pushes, winPct: denom > 0 ? wins / denom : null });
+      const out = {};
+      for (const e of MODEL_ERAS) out[e.key] = tallyRecord(allRows.filter(r => r.date >= e.from && r.date <= e.to));
+      setEraRecords(out);
     }
-    fetchOfficialRecord();
+    fetchEraRecords();
   }, []);
 
   useEffect(() => {
@@ -226,24 +279,12 @@ export default function DailyMatchupViz() {
       const { data, error } = await supabase
         .from("historic_games").select("official_win,official_push,official_pick,official_play,date").eq("date", yIso);
       if (error) { console.error(error); return; }
-      const isOfficialPlay = r => {
-        const op = String(r.official_play || "").toUpperCase();
-        const ok = String(r.official_pick || "").toUpperCase();
-        return (op && op !== "NO") || (ok && ok !== "NO_PLAY");
-      };
-      let wins = 0, losses = 0, pushes = 0;
-      for (const r of (data || [])) {
-        if (!isOfficialPlay(r)) continue;
-        const w = Number(r.official_win), p = Number(r.official_push);
-        if (p === 1) pushes++; else if (w === 1) wins++; else if (w === 0) losses++;
-      }
-      const denom = wins + losses;
-      setYesterdayRecord({ wins, losses, pushes, winPct: denom > 0 ? wins / denom : null });
+      setYesterdayRecord(tallyRecord(data || []));
     }
     fetchYesterdayRecord();
   }, []);
 
-  // Filters + sort 
+  // ── Filters + sort ────────────────────────────────────────────────────────
   const filteredMatchups = useMemo(() => {
     const s = searchText.trim().toLowerCase();
     const h = homeContains.trim().toLowerCase();
@@ -265,7 +306,7 @@ export default function DailyMatchupViz() {
         if (modelCorrectFilter === "Incorrect" && !isIncorrect) return false;
       }
       if (s) {
-        const blob = [r.source, r.date, r.home, r.away, r.model_pick, r.official_pick, r.official_play, r.score].filter(Boolean).join(" | ").toLowerCase();
+        const blob = [r.source, r.season, r.model, r.date, r.home, r.away, r.model_pick, r.official_pick, r.official_play, r.score].filter(Boolean).join(" | ").toLowerCase();
         if (!blob.includes(s)) return false;
       }
       return true;
@@ -298,13 +339,13 @@ export default function DailyMatchupViz() {
     else { setSortKey(key); setSortDir("asc"); }
   };
 
-  // Derived sim values 
+  // ── Derived sim values ────────────────────────────────────────────────────
   const t1prob = result ? Number(result.team1_win_prob) : null;
   const t2prob = result ? Number(result.team2_win_prob) : null;
   const winner = result && t1prob != null && t2prob != null
     ? (t1prob >= t2prob ? result.team1 : result.team2) : null;
 
-  // Shared styles 
+  // ── Shared styles ─────────────────────────────────────────────────────────
   const inputStyle = {
     background: "transparent",
     border: "1.5px solid color-mix(in srgb, var(--foreground) 20%, transparent)",
@@ -344,6 +385,7 @@ export default function DailyMatchupViz() {
   });
 
   const COLUMNS = [
+    ["season", "Season"],
     ["date", "Date"],
     ["home", "Home"],
     ["away", "Away"],
@@ -360,6 +402,7 @@ export default function DailyMatchupViz() {
     ["model_pick", "Model Pick"],
     ["model_correct", "Model ✓"],
     ["official_pick", "Official Pick"],
+    ["model", "Model"],
     ["source", "Source"],
   ];
 
@@ -377,6 +420,8 @@ export default function DailyMatchupViz() {
         .team-card:hover { border-color: color-mix(in srgb, var(--navbar) 80%, transparent) !important; }
         .matchup-row:hover { background: color-mix(in srgb, var(--navbar) 12%, transparent); }
         .sort-th:hover { opacity: 0.8 !important; }
+        .venue-btn { transition: background 0.15s, opacity 0.15s; }
+        .venue-btn:hover { opacity: 0.85; }
         @keyframes fadeUp {
           from { opacity: 0; transform: translateY(8px); }
           to   { opacity: 1; transform: translateY(0); }
@@ -391,7 +436,7 @@ export default function DailyMatchupViz() {
 
       <div style={{ maxWidth: 1200, margin: "0 auto", padding: "32px 20px" }}>
 
-        {/* SIMULATOR */}
+        {/* ── SIMULATOR ─────────────────────────────────────────────────── */}
         <div style={{ maxWidth: 700, margin: "0 auto 48px" }}>
           <div style={{ textAlign: "center", marginBottom: 28 }}>
             <div style={{ fontSize: 28, marginBottom: 6 }}>🏀</div>
@@ -399,7 +444,7 @@ export default function DailyMatchupViz() {
               CBB Live Matchup Simulator
             </h1>
             <p style={{ margin: 0, fontSize: 13, opacity: 0.4 }}>
-              2025–26 season · 100,000 simulations per matchup
+              2026–27 season · Hoop-Explorer model · pick the venue
             </p>
           </div>
 
@@ -474,6 +519,36 @@ export default function DailyMatchupViz() {
             </div>
           </div>
 
+          {/* Venue */}
+          <div style={{ display: "flex", justifyContent: "center", marginBottom: 14 }}>
+            <div style={{
+              display: "inline-flex", gap: 3, padding: 3, borderRadius: 999,
+              border: "1.5px solid color-mix(in srgb, var(--navbar) 50%, transparent)",
+            }}>
+              {[
+                ["team1", `${team1 || "Team 1"} home`],
+                ["neutral", "Neutral"],
+                ["team2", `${team2 || "Team 2"} home`],
+              ].map(([key, label]) => (
+                <button
+                  key={key}
+                  className="venue-btn"
+                  onClick={() => { setVenue(key); setResult(null); }}
+                  style={{
+                    border: "none", borderRadius: 999, padding: "6px 14px",
+                    fontSize: 12, fontWeight: 700, fontFamily: "var(--font-mono)",
+                    cursor: "pointer", color: "var(--foreground)",
+                    background: venue === key ? "var(--navbar)" : "transparent",
+                    opacity: venue === key ? 1 : 0.55,
+                    maxWidth: 220, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap",
+                  }}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          </div>
+
           {/* Simulate button */}
           <button
             className="sim-btn"
@@ -487,7 +562,7 @@ export default function DailyMatchupViz() {
               marginBottom: 16,
             }}
           >
-            {simLoading ? "Simulating 100,000 games…" : "Simulate Live Matchup"}
+            {simLoading ? "Simulating…" : "Simulate Live Matchup"}
           </button>
 
           {/* Result card */}
@@ -503,7 +578,7 @@ export default function DailyMatchupViz() {
                 borderBottom: "1px solid color-mix(in srgb, var(--navbar) 35%, transparent)",
               }}>
                 <div style={{ fontSize: 10, fontFamily: "var(--font-mono)", opacity: 0.4, letterSpacing: 1, textTransform: "uppercase", marginBottom: 4 }}>
-                  Projected Winner (Neutral Court)
+                  Projected Winner ({result.home === 1 ? `at ${result.team1}` : result.home === -1 ? `at ${result.team2}` : "Neutral Court"})
                 </div>
                 <div style={{ fontSize: 18, fontWeight: 700 }}>
                   {winner}&nbsp;
@@ -546,7 +621,7 @@ export default function DailyMatchupViz() {
                   </span>
                 </div>
                 <div style={{ fontSize: 10, opacity: 0.3, textAlign: "center", marginTop: 10, fontFamily: "var(--font-mono)", letterSpacing: 1 }}>
-                  BASED ON 100,000 SIMULATED GAMES
+                  HOOP-EXPLORER MODEL · 2026–27
                 </div>
               </div>
             </div>
@@ -562,14 +637,14 @@ export default function DailyMatchupViz() {
           )}
         </div>
 
-        {/* DAILY MATCHUPS  */}
+        {/* ── DAILY MATCHUPS ────────────────────────────────────────────── */}
         <div>
           {/* Section header + record badges */}
           <div style={{ marginBottom: 20 }}>
             <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap", marginBottom: 10 }}>
               <h2 style={{ fontSize: 22, fontWeight: 700, margin: 0 }}>Daily Matchups</h2>
 
-              {/* Season record badge */}
+              {/* Current season record (HE model) */}
               <span style={{
                 background: "color-mix(in srgb, var(--navbar) 30%, transparent)",
                 border: "1.5px solid color-mix(in srgb, var(--navbar) 50%, transparent)",
@@ -577,14 +652,14 @@ export default function DailyMatchupViz() {
                 fontSize: 12, fontFamily: "var(--font-mono)",
                 display: "inline-flex", gap: 6, alignItems: "center",
               }}>
-                <span style={{ opacity: 0.5, fontSize: 10, letterSpacing: 1, textTransform: "uppercase" }}>Season</span>
-                <span style={{ color: "#059669", fontWeight: 700 }}>{officialRecord.wins}W</span>
+                <span style={{ opacity: 0.5, fontSize: 10, letterSpacing: 1, textTransform: "uppercase" }}>2026–27</span>
+                <span style={{ color: "#059669", fontWeight: 700 }}>{eraRecords.he.wins}W</span>
                 <span style={{ opacity: 0.3 }}>–</span>
-                <span style={{ color: "#dc2626", fontWeight: 700 }}>{officialRecord.losses}L</span>
+                <span style={{ color: "#dc2626", fontWeight: 700 }}>{eraRecords.he.losses}L</span>
                 <span style={{ opacity: 0.3 }}>–</span>
-                <span style={{ opacity: 0.6 }}>{officialRecord.pushes}P</span>
-                {officialRecord.winPct !== null && (
-                  <span style={{ opacity: 0.6 }}>· {(officialRecord.winPct * 100).toFixed(1)}%</span>
+                <span style={{ opacity: 0.6 }}>{eraRecords.he.pushes}P</span>
+                {eraRecords.he.winPct !== null && (
+                  <span style={{ opacity: 0.6 }}>· {(eraRecords.he.winPct * 100).toFixed(1)}%</span>
                 )}
               </span>
 
@@ -606,6 +681,26 @@ export default function DailyMatchupViz() {
                   <span style={{ opacity: 0.6 }}>· {(yesterdayRecord.winPct * 100).toFixed(1)}%</span>
                 )}
               </span>
+
+              {/* Last season, old model - kept for reference */}
+              <span style={{
+                background: "color-mix(in srgb, var(--navbar) 6%, transparent)",
+                border: "1.5px solid color-mix(in srgb, var(--navbar) 25%, transparent)",
+                borderRadius: 20, padding: "4px 12px",
+                fontSize: 12, fontFamily: "var(--font-mono)",
+                display: "inline-flex", gap: 6, alignItems: "center", opacity: 0.75,
+              }}>
+                <span style={{ opacity: 0.5, fontSize: 10, letterSpacing: 1, textTransform: "uppercase" }}>2025–26 · old model</span>
+                <span style={{ color: "#059669", fontWeight: 700 }}>{eraRecords.sq.wins}W</span>
+                <span style={{ opacity: 0.3 }}>–</span>
+                <span style={{ color: "#dc2626", fontWeight: 700 }}>{eraRecords.sq.losses}L</span>
+                <span style={{ opacity: 0.3 }}>–</span>
+                <span style={{ opacity: 0.6 }}>{eraRecords.sq.pushes}P</span>
+                {eraRecords.sq.winPct !== null && (
+                  <span style={{ opacity: 0.6 }}>· {(eraRecords.sq.winPct * 100).toFixed(1)}%</span>
+                )}
+              </span>
+
             </div>
 
             {/* Definition notes */}
@@ -617,8 +712,9 @@ export default function DailyMatchupViz() {
             }}>
               {[
                 ["Official Play", "Model's flagged bet where abs(vegas_line) ≤ 18 and abs(spread_diff) ≥ 5. *Changed from ≥ 4 on 1/9/2026*"],
-                ["Home / Away Win %", "Each team's expected probability of winning on a neutral court."],
-                ["Suggested Odds", "Neutral-court projection adjusted by a standard 3-point home-court advantage."],
+                ["Home / Away Win %", "2026–27: each team's chance to win including home court (neutral sites get none). 2025–26: neutral-court probability."],
+                ["Suggested Odds", "Model's spread from the home team's side (negative = home favored). 2026–27: home court is built into the model. 2025–26: neutral projection plus a 3-point home-court adjustment."],
+                ["Model", "Which model made the pick: HE model (2026–27, Hoop-Explorer) or old model (2025–26)."],
               ].map(([term, def]) => (
                 <div key={term} style={{ fontSize: 12, lineHeight: 1.5 }}>
                   <span style={{ fontWeight: 700, fontFamily: "var(--font-mono)", fontSize: 11 }}>{term}</span>
@@ -634,7 +730,7 @@ export default function DailyMatchupViz() {
               <label style={labelStyle}>From</label>
               <input
                 className="dmv-input" type="date" value={fromDate}
-                onChange={e => setFromDate(e.target.value)}
+                onChange={e => { setFromDate(e.target.value); setSeason("custom"); }}
                 disabled={source === "Today"}
                 style={{ ...inputStyle, width: "auto", opacity: source === "Today" ? 0.4 : 1 }}
               />
@@ -643,7 +739,7 @@ export default function DailyMatchupViz() {
               <label style={labelStyle}>To</label>
               <input
                 className="dmv-input" type="date" value={toDate}
-                onChange={e => setToDate(e.target.value)}
+                onChange={e => { setToDate(e.target.value); setSeason("custom"); }}
                 disabled={source === "Today"}
                 style={{ ...inputStyle, width: "auto", opacity: source === "Today" ? 0.4 : 1 }}
               />
@@ -657,6 +753,20 @@ export default function DailyMatchupViz() {
               >
                 <option value="Today">Today (CT)</option>
                 <option value="Historic">Historic</option>
+              </select>
+            </div>
+            <div style={{ flex: "0 0 auto" }}>
+              <label style={labelStyle}>Season</label>
+              <select
+                className="dmv-input" value={season}
+                onChange={e => setSeason(e.target.value)}
+                disabled={source === "Today"}
+                style={{ ...inputStyle, width: "auto", opacity: source === "Today" ? 0.4 : 1 }}
+              >
+                <option value="custom">Custom dates</option>
+                <option value="2026-27">2026–27 (HE model)</option>
+                <option value="2025-26">2025–26 (old model)</option>
+                <option value="all">All seasons</option>
               </select>
             </div>
             <button
@@ -728,7 +838,7 @@ export default function DailyMatchupViz() {
             overflow: "hidden",
           }}>
             <div style={{ overflowX: "auto" }}>
-              <table style={{ width: "100%", borderCollapse: "collapse", minWidth: 1400, fontSize: 13 }}>
+              <table style={{ width: "100%", borderCollapse: "collapse", minWidth: 1560, fontSize: 13 }}>
                 <thead>
                   <tr style={{ background: "color-mix(in srgb, var(--navbar) 25%, transparent)" }}>
                     {COLUMNS.map(([key, label]) => (
@@ -772,6 +882,7 @@ export default function DailyMatchupViz() {
                           animationDelay: `${Math.min(idx * 15, 300)}ms`,
                         }}
                       >
+                        <td style={{ padding: "9px 12px", whiteSpace: "nowrap", fontFamily: "var(--font-mono)", fontSize: 12, opacity: 0.6 }}>{r.season}</td>
                         <td style={{ padding: "9px 12px", whiteSpace: "nowrap", fontFamily: "var(--font-mono)", fontSize: 12, opacity: 0.6 }}>{r.date}</td>
                         <td style={{ padding: "9px 12px", whiteSpace: "nowrap", fontWeight: 600 }}>{r.home}</td>
                         <td style={{ padding: "9px 12px", whiteSpace: "nowrap", fontWeight: 600 }}>{r.away}</td>
@@ -810,6 +921,7 @@ export default function DailyMatchupViz() {
                           ) : ""}
                         </td>
                         <td style={{ padding: "9px 12px", whiteSpace: "nowrap" }}>{r.official_pick ?? ""}</td>
+                        <td style={{ padding: "9px 12px", whiteSpace: "nowrap", fontSize: 12, opacity: 0.6 }}>{r.model}</td>
                         <td style={{ padding: "9px 12px", whiteSpace: "nowrap" }}>
                           <span style={{
                             fontSize: 10, fontFamily: "var(--font-mono)", letterSpacing: 0.5,
@@ -822,7 +934,7 @@ export default function DailyMatchupViz() {
 
                   {!matchupsLoading && sortedMatchups.length === 0 && (
                     <tr>
-                      <td colSpan={17} style={{ padding: "40px 20px", textAlign: "center", opacity: 0.35, fontSize: 13 }}>
+                      <td colSpan={COLUMNS.length} style={{ padding: "40px 20px", textAlign: "center", opacity: 0.35, fontSize: 13 }}>
                         No games found for current filters.
                       </td>
                     </tr>
